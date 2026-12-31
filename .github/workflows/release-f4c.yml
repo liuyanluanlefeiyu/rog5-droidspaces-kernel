@@ -1,0 +1,139 @@
+name: Publish f4c kernel to Release
+
+# Downloads the already-built f4c artifacts from run 52976311818 (no rebuild) and
+# publishes them as a GitHub Release so the image does not expire with artifacts.
+# Image artifact 18334879139, meta artifact 18334524943.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download f4c artifacts from the build run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -o f4c-image.zip \
+            "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/18334879139/zip"
+          curl -fL --retry 3 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -o f4c-meta.zip \
+            "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/18334524943/zip"
+          unzip -o f4c-image.zip -d f4c
+          unzip -o f4c-meta.zip  -d f4c
+          ls -l f4c
+
+      - name: Verify SHA256 of the image
+        run: |
+          set -euo pipefail
+          echo "390c829c62e22c73dff39288014ad0aeba6f307086e9aa330c5c7a5a87b2ef08  f4c/Image" | sha256sum -c -
+
+      - name: Prepare release assets
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp f4c/Image               out/Image-f4c-systemd260
+          cp f4c/Image.gz            out/Image-f4c-systemd260.gz
+          cp f4c/kernel.config       out/kernel-f4c.config
+          cp f4c/config-vs-stock.diff out/config-vs-stock-f4c.diff
+          ( cd out && sha256sum Image-f4c-systemd260 Image-f4c-systemd260.gz kernel-f4c.config config-vs-stock-f4c.diff > SHA256SUMS.txt )
+          cat out/SHA256SUMS.txt
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG=f4c-5.4.210-qgki-perf
+          cat > notes.md <<'EOF'
+          ## ROG5 容器内核 f4c（f2 + systemd 260 backports，零 CRC 漂移）
+
+          **机型**：ASUS ROG Phone 5（anakin / ASUS_I005D / ZS673KS）
+          **固件基线**：WW_33.0210.0210.242（Android 13，QSSI13.0）
+          **源码树**：alfaonyt/android_kernel_asus_sm8350 @ lineage-20（LA.UM.9.14.r1-20800-LAHAINA.QSSI13.0）
+          **工具链**：AOSP clang 11.0.2（r383902b，与原厂内核完全同版）+ LTO_CLANG + CFI_CLANG
+          **配置基准**：从原厂内核 IKCONFIG 提取的完整 `.config`
+          **镜像**：46,309,888 字节，SHA256 `390c829c62e22c73dff39288014ad0aeba6f307086e9aa330c5c7a5a87b2ef08`
+
+          ### 相对 f2 新增（systemd 260 backports）
+
+          合入 [Droidspaces/droidspaces-backports](https://github.com/Droidspaces/droidspaces-backports)
+          的 5.4 系列 6 个补丁（pin `20b71ba`）：
+
+          | 补丁 | 内容 |
+          |---|---|
+          | 0001 / 0002 | `statx` 新增 `STATX_MNT_ID` / `stx_mnt_id` 与 `STATX_ATTR_MOUNT_ROOT` |
+          | 0003 | `utimensat` 支持 `AT_EMPTY_PATH` |
+          | 0004 | `vfs: faccessat2`（syscall **439**） |
+          | 0005 / 0006 | `open: close_range`（syscall **436**）+ arm64 wire-up |
+          | 重编号 | `process_madvise` 436→**440**，`__NR_syscalls` 437→441，对齐 GKI / AOSP bionic（Android 13） |
+
+          systemd 259 起每个服务 fork 前调用 `close_range(2)`（glibc 走主线编号 436）。f2 上该编号
+          被 vendor 树的 `process_madvise` 占用，导致容器内 dbus / ssh / logind / udisks2 等全部
+          `Failed at step FDS (202/FDS)`。f4c 提供真 `close_range` 与 `faccessat2`，并满足
+          systemd 260+ 的 `statx mnt_id / mount_root` 需求。
+
+          ### KABI 保持（零 CRC 漂移）
+
+          1. `struct kstat` 新增的 `u64 mnt_id` 用 `#ifndef __GENKSYMS__` 对 genksyms（CRC 计算）
+             隐藏，避免经 `inode_operations.getattr(struct kstat *)` 污染 inode / dentry / path / file
+             传递引用链（否则 8189/13586 个符号 CRC 漂移 → 真机卡开机）；
+          2. `fs/stat.c` 不引入 `fs/mount.h`（补丁原样会引入，使 `struct vfsmount` 在该 TU 变为完整
+             类型，9 个符号 CRC 漂移）；`mnt_id` / `mount_root` 访问移至 `fs/namespace.c` 的
+             `mnt_id_of()` / `mnt_is_root()`。
+
+          构建内置 **abi-check 门禁**（f4c 与 f2-ref 同 run 构建后逐符号 diff `Module.symvers`）：
+
+          ```
+          ref symbols=13586, candidate symbols=13586
+          CHANGED CRC: 0    REMOVED: 0    ADDED: 0
+          ```
+
+          **真机实测**：boot 正常；`dmesg | grep -ci "disagrees about version of symbol"` = 0；
+          Ubuntu（systemd 259.9）容器可进入桌面环境，dbus / ssh / logind 不再报 202/FDS。
+
+          ### 未提供的能力（会破坏 vendor ABI，永久放弃）
+
+          同 f2：`CGROUP_PIDS`、`CGROUP_DEVICE`（`CGROUP_SUBSYS_COUNT` 编译期常量）、
+          `CFS_BANDWIDTH`（调度器结构体布局）、`BRIDGE_NETFILTER` / `IP_SET`（冗余且卡开机）。
+          替代方案：cpuset 绑核、容器内 `ulimit -u`。
+
+          ### 已知提示（正常工作现象）
+
+          - 开机弹“您的设备内部出现了问题”：Android 兼容性矩阵要求 `CONFIG_SYSVIPC=n`，与容器需求
+            冲突，仅策略提示，**不影响任何功能**；
+          - 容器控制台 `bpf-firewall: Attaching egress BPF program to cgroup ... Operation not
+            permitted`：cgroup BPF attach 无权限，仅警告；
+          - 容器控制台 `Failed to read pids.max ... No data available`：对应放弃的
+            `CONFIG_CGROUP_PIDS`，systemd 自动忽略。
+
+          ### 刷入与回退
+
+          ```
+          # 用 APatch 重新修补 Image 后写入，或直接写打好包的 boot 镜像
+          fastboot flash boot new-boot.img
+
+          # 回退
+          fastboot flash boot boot_apatch_backup.img
+          ```
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/* --clobber
+          else
+            gh release create "$TAG" out/* \
+              --title "ROG5 容器内核 f4c (f2 + systemd 260 backports)" \
+              --notes-file notes.md
+          fi
+          gh release view "$TAG" --json assets --jq '.assets[] | "\(.name)  \(.size) bytes"'
