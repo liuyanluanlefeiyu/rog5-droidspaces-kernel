@@ -1,4 +1,4 @@
-name: DIAG v2 fs/stat.o symversions + preprocessed diff
+name: DIAG v3 fs/stat.o symversions + preprocessed diff
 
 # v2: capture stat.o.symversions (symbol->crc per TU) for ref and f4b tree
 # states, plus the preprocessed (-D__GENKSYMS__) translation units, and diff.
@@ -103,10 +103,9 @@ jobs:
           export PATH="$HOME/clang11/bin:$PATH"
           mkdir -p ../diag
           make -j"$(nproc)" V=1 O=../out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-            CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 fs/stat.o fs/proc/inode.o \
-            > ../diag/ref-build.log 2>&1 || { tail -40 ../diag/ref-build.log; exit 1; }
-          cp ../out/fs/stat.o.symversions     ../diag/ref.stat.symversions
-          cp ../out/fs/proc/inode.o.symversions ../diag/ref.inode.symversions
+            CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 fs/stat.o \
+            > ../diag/ref-build.log 2>&1 || { tail -60 ../diag/ref-build.log; exit 1; }
+          cp ../out/fs/stat.o.symversions ../diag/ref.stat.symversions || true
           echo '==== ref stat.o symversions ===='
           cat ../diag/ref.stat.symversions
           echo '==== genksyms / clang command lines from V=1 log ===='
@@ -119,7 +118,7 @@ jobs:
           echo "clang line: $LINE"
           PRE=$(echo "$LINE" | sed -E 's/ +-c .*$//')
           echo "prefix: ${PRE:0:400}"
-          bash -c "$PRE -E -D__GENKSYMS__ fs/stat.c > ../diag/ref.stat.i"
+          bash -c "$PRE -E -D__GENKSYMS__ fs/stat.c > ../diag/ref.stat.i" || echo PREPROCESS-REF-FAILED
           wc -c ../diag/ref.stat.i
           echo '==== kstat in ref.i ===='
           grep -n -A24 'struct kstat {' ../diag/ref.stat.i | head -30
@@ -154,10 +153,9 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/clang11/bin:$PATH"
           make -j"$(nproc)" V=1 O=../out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-            CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 fs/stat.o fs/proc/inode.o \
-            > ../diag/f4b-build.log 2>&1 || { tail -40 ../diag/f4b-build.log; exit 1; }
-          cp ../out/fs/stat.o.symversions     ../diag/f4b.stat.symversions
-          cp ../out/fs/proc/inode.o.symversions ../diag/f4b.inode.symversions
+            CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 fs/stat.o \
+            > ../diag/f4b-build.log 2>&1 || { tail -60 ../diag/f4b-build.log; exit 1; }
+          cp ../out/fs/stat.o.symversions ../diag/f4b.stat.symversions || true
           echo '==== f4b stat.o symversions ===='
           cat ../diag/f4b.stat.symversions
           LINE=$(grep -m1 -E 'clang .* -o *fs/stat\.o ' ../diag/f4b-build.log || true)
@@ -167,7 +165,7 @@ jobs:
           fi
           echo "clang line: $LINE"
           PRE=$(echo "$LINE" | sed -E 's/ +-c .*$//')
-          bash -c "$PRE -E -D__GENKSYMS__ fs/stat.c > ../diag/f4b.stat.i"
+          bash -c "$PRE -E -D__GENKSYMS__ fs/stat.c > ../diag/f4b.stat.i" || echo PREPROCESS-F4B-FAILED
           wc -c ../diag/f4b.stat.i
           echo '==== kstat in f4b.i (should NOT contain mnt_id) ===='
           grep -n -A24 'struct kstat {' ../diag/f4b.stat.i | head -30
@@ -178,8 +176,8 @@ jobs:
           cd diag
           echo '########## 1. stat.o.symversions diff (the 9) ##########'
           diff ref.stat.symversions f4b.stat.symversions || true
-          echo '########## 2. proc/inode.o.symversions diff (PDE_DATA cross-check) ##########'
-          diff ref.inode.symversions f4b.inode.symversions || true
+          echo '########## 2. genksyms invocation lines from both V=1 logs ##########'
+          grep -h -E 'genksyms|GENKSYMS|__GENKSYMS__' ref-build.log f4b-build.log | head -20 || true
           echo '########## 3. preprocessed TU diff line count ##########'
           diff ref.stat.i f4b.stat.i | wc -l || true
           echo '########## 4. preprocessed TU diff (first 260 lines) ##########'
@@ -200,8 +198,8 @@ jobs:
           path: |
             diag/ref.stat.symversions
             diag/f4b.stat.symversions
-            diag/ref.inode.symversions
-            diag/f4b.inode.symversions
             diag/ref.stat.i
             diag/f4b.stat.i
+            diag/ref-build.log
+            diag/f4b-build.log
           if-no-files-found: warn
