@@ -202,7 +202,6 @@ jobs:
           gzip -dc ../out/arch/arm64/boot/Image.gz > ../out/Image
           cp ../out/arch/arm64/boot/Image.gz ../out/Image.gz
           cp ../out/.config ../out/kernel.config
-          cp ../out/Module.symvers ../out/Module.symvers
           ver=$(sed -n 's/^#define UTS_RELEASE "\(.*\)"/\1/p' ../out/include/generated/utsrelease.h)
           echo "UTS_RELEASE = $ver"
           [ "$ver" = "5.4.210-qgki-perf" ] || { echo 'vermagic mismatch! abort'; exit 1; }
