@@ -107,6 +107,27 @@ jobs:
           git commit -am 'apply DroidSpaces KABI patches'
           git status --porcelain
 
+      - name: Align process_madvise to GKI number 440 (f4 only)
+        if: matrix.with_backports == 'yes'
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          # This vendor tree puts process_madvise at 436 and __NR_syscalls at 437,
+          # while GKI / AOSP bionic (Android 13) use 440 / 441 and expect
+          # close_range=436, faccessat2=439. Move process_madvise to 440 and bump
+          # both counts first, so the upstream backports land on mainline numbers.
+          sed -i 's/^#define __NR_process_madvise 436$/#define __NR_process_madvise 440/' include/uapi/asm-generic/unistd.h
+          sed -i 's/^#define __NR_syscalls 437$/#define __NR_syscalls 441/'                    include/uapi/asm-generic/unistd.h
+          sed -i 's/^#define __NR_process_madvise 436$/#define __NR_process_madvise 440/' arch/arm64/include/asm/unistd32.h
+          sed -i 's/^#define __NR_compat_syscalls[ \t]*437$/#define __NR_compat_syscalls\t\t441/' arch/arm64/include/asm/unistd.h
+          sed -i 's/^436\tcommon\tprocess_madvise/440\tcommon\tprocess_madvise/' arch/arm/tools/syscall.tbl
+          echo '=== renumber result ==='
+          grep -n '__NR_process_madvise\|__NR_syscalls' include/uapi/asm-generic/unistd.h
+          grep -n '__NR_process_madvise' arch/arm64/include/asm/unistd32.h
+          grep -n '__NR_compat_syscalls' arch/arm64/include/asm/unistd.h
+          grep -n 'process_madvise' arch/arm/tools/syscall.tbl
+          git commit -am 'arm64: move process_madvise to 440, grow syscall tables to 441'
+
       - name: Apply systemd-260 backports (f4 only)
         if: matrix.with_backports == 'yes'
         working-directory: kernel
@@ -119,6 +140,8 @@ jobs:
           grep -n 'STATX_ATTR_MOUNT_ROOT' include/uapi/linux/stat.h
           grep -n '__NR_close_range' include/uapi/asm-generic/unistd.h arch/arm64/include/asm/unistd32.h
           grep -n '__NR_faccessat2' include/uapi/asm-generic/unistd.h arch/arm64/include/asm/unistd32.h
+          grep -n '__NR_syscalls' include/uapi/asm-generic/unistd.h
+          grep -n '__NR_compat_syscalls' arch/arm64/include/asm/unistd.h
           grep -n 'mnt_id' include/linux/stat.h
           git log --oneline | head -8
           git status --porcelain
