@@ -1,0 +1,409 @@
+name: ROG5 f4d (f4c + procfs named hidepid)
+
+# f4b booted fine (disagrees=0) but the ABI gate still showed 9 moved CRCs in
+# the fs/stat.c TU. Root cause (proven by a symtypes/preprocessed-TU diff):
+# upstream patch 0001 adds `#include "mount.h"` to fs/stat.c. That completes
+# struct vfsmount in this translation unit; genksyms then expands struct path's
+# vfsmount field (reached via inode_operations.getattr -> const struct path *),
+# while in the original TU vfsmount was an incomplete forward-declared type.
+# The 9 symbols whose expansion transits struct path/inode moved; vfs_statx /
+# vfs_statx_fd (struct kstat only) stayed put.
+#
+# f4c keeps every backport but moves the two direct vfsmount/mount accesses
+# out of fs/stat.c:
+#   - drop `#include "mount.h"` from fs/stat.c again
+#   - stat->mnt_id = mnt_id_of(&path);        (helper in fs/namespace.c)
+#   - if (mnt_is_root(&path))                 (helper in fs/namespace.c)
+# so fs/stat.c's include set is byte-identical to the original, and together
+# with the genksyms-masked kstat.mnt_id every single exported CRC equals f2-ref.
+#
+# The abi-check job diffs the fresh f4c Module.symvers against the f2-ref
+# Module.symvers built in the same run and FAILS on any moved/removed CRC.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: f4d
+            with_backports: 'yes'
+            opts: 'SYSVIPC SYSVIPC_SYSCTL SYSVIPC_COMPAT POSIX_MQUEUE POSIX_MQUEUE_SYSCTL IPC_NS USER_NS PID_NS DEVTMPFS TMPFS_XATTR TMPFS_POSIX_ACL MACVLAN IP6_NF_NAT IP6_NF_TARGET_MASQUERADE'
+          - kind: f2-ref
+            with_backports: 'no'
+            opts: 'SYSVIPC SYSVIPC_SYSCTL SYSVIPC_COMPAT POSIX_MQUEUE POSIX_MQUEUE_SYSCTL IPC_NS USER_NS PID_NS DEVTMPFS TMPFS_XATTR TMPFS_POSIX_ACL MACVLAN IP6_NF_NAT IP6_NF_TARGET_MASQUERADE'
+    name: kernel (${{ matrix.kind }})
+    steps:
+      - name: Checkout this package
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            cpio kmod zip zstd python3 curl \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Fetch AOSP clang 11.0.2 (r383902b) - verified download with retries
+        run: |
+          set -euo pipefail
+          base=https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive
+          ok=0
+          for attempt in 1 2 3; do
+            for ref in refs/heads/android11-release refs/heads/android11-gsi refs/heads/android-11.0.0_r1; do
+              echo "attempt=$attempt ref=$ref"
+              rm -f /tmp/clang.tar.gz
+              if curl -fL --retry 5 --retry-all-errors --retry-delay 5 \
+                   --connect-timeout 30 -o /tmp/clang.tar.gz \
+                   "$base/$ref/clang-r383902b.tar.gz" \
+                 && tar tzf /tmp/clang.tar.gz > /dev/null 2>&1; then
+                echo "verified tarball from $ref"; ok=1; break 2
+              fi
+            done
+          done
+          [ "$ok" -eq 1 ] || { echo 'FATAL: clang download failed or archive corrupt'; exit 1; }
+          mkdir -p "$HOME/clang11"
+          tar xf /tmp/clang.tar.gz -C "$HOME/clang11"
+          echo "$HOME/clang11/bin" >> "$GITHUB_PATH"
+          "$HOME/clang11/bin/clang" --version | grep -q 'clang version 11\.0\.2'
+
+      - name: Clone ROG5 kernel (lineage-20 = 5.4.210-qgki-perf, QSSI13.0)
+        run: |
+          git clone --depth=1 -b lineage-20 \
+            https://github.com/alfaonyt/android_kernel_asus_sm8350 kernel
+
+      - name: Fetch DroidSpaces systemd-260 backports (5.4 series, pinned)
+        if: matrix.with_backports == 'yes'
+        run: |
+          set -euo pipefail
+          sha=20b71baa54ea2041c5c7a82047f3e83584588c6d
+          base="https://raw.githubusercontent.com/Droidspaces/droidspaces-backports/$sha/kernel-5.4-series"
+          mkdir -p backports
+          for p in \
+            0001-statx-add-mount-ID \
+            0002-statx-add-mount_root \
+            0003-utimensat-AT_EMPTY_PATH-support \
+            0004-vfs-add-faccessat2-syscall \
+            0005-open-add-close_range \
+            0006-arch-wire-up-close_range ; do
+            curl -fsSL --retry 5 -o "backports/$p.patch" "$base/$p.patch"
+            echo "fetched $p.patch"
+          done
+          ls -l backports
+
+      - name: Apply DroidSpaces KABI patches
+        working-directory: kernel
+        run: |
+          git apply --check -v "$GITHUB_WORKSPACE/0001-rog5-sysvipc-kabi.patch"
+          git apply        "$GITHUB_WORKSPACE/0001-rog5-sysvipc-kabi.patch"
+          git apply --check -v "$GITHUB_WORKSPACE/0002-rog5-posix-mqueue-kabi.patch"
+          git apply        "$GITHUB_WORKSPACE/0002-rog5-posix-mqueue-kabi.patch"
+          git config user.email ci@local
+          git config user.name ci
+          git commit -am 'apply DroidSpaces KABI patches'
+          git status --porcelain
+
+      - name: Align process_madvise to GKI number 440 (f4d only)
+        if: matrix.with_backports == 'yes'
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          sed -i 's/^#define __NR_process_madvise 436$/#define __NR_process_madvise 440/' include/uapi/asm-generic/unistd.h
+          sed -i 's/^#define __NR_syscalls 437$/#define __NR_syscalls 441/'                    include/uapi/asm-generic/unistd.h
+          sed -i 's/^#define __NR_process_madvise 436$/#define __NR_process_madvise 440/' arch/arm64/include/asm/unistd32.h
+          sed -i 's/^#define __NR_compat_syscalls[ \t]*437$/#define __NR_compat_syscalls\t\t441/' arch/arm64/include/asm/unistd.h
+          sed -i 's/^436\tcommon\tprocess_madvise/440\tcommon\tprocess_madvise/' arch/arm/tools/syscall.tbl
+          echo '=== renumber result ==='
+          grep -n '__NR_process_madvise\|__NR_syscalls' include/uapi/asm-generic/unistd.h
+          grep -n 'process_madvise' arch/arm/tools/syscall.tbl
+          git commit -am 'arm64: move process_madvise to 440, grow syscall tables to 441'
+
+      - name: Apply systemd-260 backports (f4d only)
+        if: matrix.with_backports == 'yes'
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          git am "$GITHUB_WORKSPACE"/backports/*.patch
+          echo '=== backports applied, verification ==='
+          grep -n 'stx_mnt_id' include/uapi/linux/stat.h
+          grep -n 'mnt_id' include/linux/stat.h
+          git log --oneline | head -10
+
+      - name: KABI fix - keep fs/stat.c free of fs/mount.h (f4d only)
+        if: matrix.with_backports == 'yes'
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 - <<'EOF'
+          s = open('fs/stat.c').read()
+          inc = '#include "mount.h"\n'
+          assert s.count(inc) == 1, 'mount.h include not found exactly once'
+          s = s.replace(inc, '')
+          old = '\tstat->mnt_id = real_mount(path.mnt)->mnt_id;\n'
+          assert s.count(old) == 1, 'mnt_id assignment not found exactly once'
+          s = s.replace(old, '\tstat->mnt_id = mnt_id_of(&path);\n')
+          old = '\tif (path.mnt->mnt_root == path.dentry)\n'
+          assert s.count(old) == 1, 'mnt_root compare not found exactly once'
+          s = s.replace(old, '\tif (mnt_is_root(&path))\n')
+          anchor = '\n/**\n * generic_fillattr - Fill in the basic attributes from the inode struct'
+          assert s.count(anchor) == 1, 'generic_fillattr comment anchor not found exactly once'
+          decls = ('\n\nextern u64 mnt_id_of(const struct path *path);\n'
+                   'extern int mnt_is_root(const struct path *path);\n')
+          s = s.replace(anchor, decls + anchor)
+          open('fs/stat.c', 'w').write(s)
+
+          s = open('fs/namespace.c').read()
+          s += ('\n/* DroidSpaces KABI helpers: fs/stat.c must stay free of fs/mount.h so\n'
+                ' * genksyms keeps seeing an incomplete struct vfsmount there. */\n'
+                'u64 mnt_id_of(const struct path *path)\n'
+                '{\n'
+                '\treturn real_mount(path->mnt)->mnt_id;\n'
+                '}\n'
+                '\n'
+                'int mnt_is_root(const struct path *path)\n'
+                '{\n'
+                '\treturn path->mnt->mnt_root == path->dentry;\n'
+                '}\n')
+          open('fs/namespace.c', 'w').write(s)
+
+          s = open('fs/internal.h').read()
+          s += ('\n/* DroidSpaces KABI helpers, implemented in fs/namespace.c */\n'
+                'extern u64 mnt_id_of(const struct path *path);\n'
+                'extern int mnt_is_root(const struct path *path);\n')
+          open('fs/internal.h', 'w').write(s)
+          print('fs/stat.c decoupled from fs/mount.h')
+          EOF
+          echo '=== verification ==='
+          if grep -n 'mount\.h' fs/stat.c; then echo 'ERROR: mount.h reference left in fs/stat.c'; exit 1; fi
+          grep -n 'mnt_id_of\|mnt_is_root' fs/stat.c fs/internal.h fs/namespace.c | head -20
+          git commit -am 'kabi: keep fs/stat.c include set unchanged so struct path CRCs stay stable'
+
+      - name: Patch procfs named hidepid values (f4d only)
+        if: matrix.with_backports == 'yes'
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 - <<'EOF'
+          p = 'fs/proc/root.c'
+          s = open(p).read()
+          inc = '#include <linux/slab.h>\n'
+          assert s.count(inc) == 1
+          s = s.replace(inc, inc + '#include <linux/string.h>\n')
+
+          old = '\tfsparam_u32("hidepid",\tOpt_hidepid),\n'
+          assert s.count(old) == 1, 'fsparam_u32 hidepid line not found'
+          s = s.replace(old, '\tfsparam_string("hidepid",\tOpt_hidepid),\n')
+
+          old = ('\tcase Opt_hidepid:\n'
+                 '\t\tctx->hidepid = result.uint_32;\n'
+                 '\t\tif (ctx->hidepid < HIDEPID_OFF ||\n'
+                 '\t\t    ctx->hidepid > HIDEPID_INVISIBLE)\n'
+                 '\t\t\treturn invalf(fc, "proc: hidepid value must be between 0 and 2.\\n");\n'
+                 '\t\tbreak;\n')
+          assert s.count(old) == 1, 'Opt_hidepid case block not found'
+          new = ('\tcase Opt_hidepid:\n'
+                 '\t\tif (proc_parse_hidepid_param(fc, param))\n'
+                 '\t\t\treturn -EINVAL;\n'
+                 '\t\tbreak;\n')
+          s = s.replace(old, new)
+
+          helper = ('/* DroidSpaces f4d: accept Linux 5.8 named hidepid values. systemd 257+\n'
+          ' * mounts proc with "hidepid=invisible" for ProtectProc=, which 5.4\n'
+          ' * rejects with EINVAL, killing sandboxed services at step NAMESPACE. */\n'
+          'static int proc_parse_hidepid_param(struct fs_context *fc,\n'
+          '\t\t\t\t    struct fs_parameter *param)\n'
+          '{\n'
+          '\tstruct proc_fs_context *ctx = fc->fs_private;\n'
+          '\tunsigned int value;\n'
+          '\n'
+          '\tif (param->type != fs_value_is_string)\n'
+          '\t\treturn invalf(fc, "proc: unexpected type of hidepid value\\n");\n'
+          '\n'
+          '\tif (!kstrtouint(param->string, 0, &value)) {\n'
+          '\t\tif (value > HIDEPID_INVISIBLE && value != 4)\n'
+          '\t\t\treturn invalf(fc, "proc: unknown value of hidepid - %s\\n",\n'
+          '\t\t\t\t      param->string);\n'
+          '\t\tctx->hidepid = value;\n'
+          '\t\treturn 0;\n'
+          '\t}\n'
+          '\n'
+          '\tif (strcmp(param->string, "off") == 0)\n'
+          '\t\tctx->hidepid = HIDEPID_OFF;\n'
+          '\telse if (strcmp(param->string, "noaccess") == 0)\n'
+          '\t\tctx->hidepid = HIDEPID_NO_ACCESS;\n'
+          '\telse if (strcmp(param->string, "invisible") == 0)\n'
+          '\t\tctx->hidepid = HIDEPID_INVISIBLE;\n'
+          '\telse if (strcmp(param->string, "ptraceable") == 0)\n'
+          '\t\tctx->hidepid = 4; /* HIDEPID_NOT_PTRACEABLE (5.8) */\n'
+          '\telse\n'
+          '\t\treturn invalf(fc, "proc: unknown value of hidepid - %s\\n",\n'
+          '\t\t\t      param->string);\n'
+          '\n'
+          '\treturn 0;\n'
+          '}\n'
+          '\n')
+          pa = 'static int proc_parse_param(struct fs_context *fc, struct fs_parameter *param)\n'
+          assert s.count(pa) == 1, 'proc_parse_param anchor not found'
+          s = s.replace(pa, helper + pa)
+          open(p, 'w').write(s)
+          print('fs/proc/root.c: named hidepid values enabled')
+          EOF
+          echo '=== verification ==='
+          grep -n 'hidepid' fs/proc/root.c | head -25
+          git commit -am 'proc: accept named hidepid mount values (Linux 5.8 backport) for systemd ProtectProc='
+
+      - name: Hide kstat.mnt_id from genksyms (KABI, f4d only)
+        if: matrix.with_backports == 'yes'
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 - <<'EOF'
+          p = 'include/linux/stat.h'
+          s = open(p).read()
+          old = '\tu64\t\tmnt_id;\n'
+          assert s.count(old) == 1, 'expected exactly one "u64 mnt_id" line in include/linux/stat.h'
+          s = s.replace(old, '#ifndef __GENKSYMS__\n' + old + '#endif\n')
+          open(p, 'w').write(s)
+          print('masked kstat.mnt_id from genksyms')
+          EOF
+          echo '=== include/linux/stat.h after masking ==='
+          grep -n -B3 -A3 'mnt_id' include/linux/stat.h
+          git commit -am 'kabi: hide kstat.mnt_id from genksyms so vendor symbol CRCs stay stable'
+
+      - name: Configure from stock config
+        working-directory: kernel
+        env:
+          KCFLAGS: -D__ANDROID_COMMON_KERNEL__
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/clang11/bin:$PATH"
+          touch .scmversion
+          make O=../out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 vendor/anakin_defconfig
+
+          cp "$GITHUB_WORKSPACE/stock.config" ../out/.config
+          ./scripts/config --file ../out/.config -d LOCALVERSION_AUTO -d RELR
+
+          opts='${{ matrix.opts }}'
+          args=''
+          for c in $opts; do args="$args -e $c"; done
+          # shellcheck disable=SC2086
+          ./scripts/config --file ../out/.config $args
+
+          make O=../out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 olddefconfig
+
+          diff -u "$GITHUB_WORKSPACE/stock.config" ../out/.config > ../out/config-vs-stock.diff || true
+
+          for c in CGROUP_PIDS CGROUP_DEVICE BRIDGE_NETFILTER IP_SET FAIR_GROUP_SCHED CFS_BANDWIDTH; do
+            if grep -q "^CONFIG_${c}=y" ../out/.config; then
+              echo "  [BAD] $c is enabled"; exit 1
+            fi
+          done
+          echo '=== container capability check ==='
+          for c in SYSVIPC POSIX_MQUEUE IPC_NS PID_NS USER_NS UTS_NS NET_NS \
+                   DEVTMPFS TMPFS_XATTR TMPFS_POSIX_ACL CGROUPS MEMCG CPUSETS \
+                   CGROUP_FREEZER CGROUP_BPF VETH BRIDGE OVERLAY_FS \
+                   NF_NAT IP_NF_NAT IP_NF_TARGET_MASQUERADE NETFILTER_XT_TARGET_MASQUERADE \
+                   MACVLAN IP6_NF_IPTABLES IP6_NF_NAT IP6_NF_TARGET_MASQUERADE; do
+            if grep -q "^CONFIG_${c}=y" ../out/.config; then echo "  [OK]   $c"; else echo "  [MISS] $c"; fi
+          done
+
+      - name: Build kernel Image.gz
+        working-directory: kernel
+        env:
+          KCFLAGS: -D__ANDROID_COMMON_KERNEL__
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/clang11/bin:$PATH"
+          make -j"$(nproc)" O=../out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 Image.gz
+
+      - name: Prepare artifacts and verify vermagic
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          gzip -dc ../out/arch/arm64/boot/Image.gz > ../out/Image
+          cp ../out/arch/arm64/boot/Image.gz ../out/Image.gz
+          cp ../out/.config ../out/kernel.config
+          ver=$(sed -n 's/^#define UTS_RELEASE "\(.*\)"/\1/p' ../out/include/generated/utsrelease.h)
+          echo "UTS_RELEASE = $ver"
+          [ "$ver" = "5.4.210-qgki-perf" ] || { echo 'vermagic mismatch! abort'; exit 1; }
+          ls -l ../out/Image
+          sha256sum ../out/Image
+
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rog5-${{ matrix.kind }}-image
+          path: |
+            out/Image
+            out/Image.gz
+          if-no-files-found: error
+          include-hidden-files: true
+
+      - name: Upload meta artifact (symvers + config)
+        uses: actions/upload-artifact@v4
+        with:
+          name: rog5-${{ matrix.kind }}-meta
+          path: |
+            out/Module.symvers
+            out/kernel.config
+            out/config-vs-stock.diff
+          if-no-files-found: error
+          include-hidden-files: true
+
+  abi-check:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Download f4d meta
+        uses: actions/download-artifact@v4
+        with:
+          name: rog5-f4d-meta
+          path: f4c
+
+      - name: Download f2-ref meta
+        uses: actions/download-artifact@v4
+        with:
+          name: rog5-f2-ref-meta
+          path: ref
+
+      - name: Diff Module.symvers (CRC gate)
+        run: |
+          set -euo pipefail
+          python3 - <<'EOF'
+          def load(p):
+              d = {}
+              for line in open(p):
+                  parts = line.split('\t')
+                  if len(parts) >= 2 and parts[0].startswith('0x'):
+                      d[parts[1]] = parts[0]
+              return d
+          ref  = load('ref/Module.symvers')
+          cand = load('f4d/Module.symvers')
+          changed = sorted(s for s in ref.keys() & cand.keys() if ref[s] != cand[s])
+          only_ref  = sorted(ref.keys() - cand.keys())
+          only_cand = sorted(cand.keys() - ref.keys())
+          print('ref symbols=%d, candidate symbols=%d' % (len(ref), len(cand)))
+          print('CHANGED CRC: %d' % len(changed))
+          for s in changed[:50]:
+              print('  %s  %s -> %s' % (s, ref[s], cand[s]))
+          print('REMOVED (in ref, missing in candidate): %d' % len(only_ref))
+          for s in only_ref[:50]:
+              print('  ' + s)
+          print('ADDED (new exports, allowed): %d' % len(only_cand))
+          for s in only_cand[:50]:
+              print('  ' + s)
+          if changed or only_ref:
+              print('ABI GATE FAILED: vendor-visible CRCs moved')
+              raise SystemExit(1)
+          print('ABI GATE PASSED: zero vendor-visible CRC changes')
+          EOF
