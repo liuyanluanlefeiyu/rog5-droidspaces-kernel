@@ -10,14 +10,17 @@
 
 ## 1. 最终产物
 
-| 项 | 值 |
-|---|---|
-| 内核版本 | `5.4.210-qgki-perf`（与原厂 UTS_RELEASE 完全一致） |
-| 镜像大小 | 46,309,888 字节（44.16 MiB，未压缩 `Image`） |
-| SHA256 | `8123b3c79a2a1823b98fedecd458e88cc0826cc3eb4f9d30d09ab49c88745890` |
-| 发布页 | [Releases · f2-5.4.210-qgki-perf](../../releases/tag/f2-5.4.210-qgki-perf) |
+当前推荐 **f4c**（f2 + systemd 260 backports，零 CRC 漂移）：
 
-Release 内附：`Image`、`Image.gz`、`kernel-f2.config`、`config-vs-stock-f2.diff`、`SHA256SUMS.txt`。
+| 项 | f4c（当前推荐） | f2（基础版） |
+|---|---|---|
+| 内核版本 | `5.4.210-qgki-perf`（与原厂完全一致） | 同左 |
+| 镜像大小 | 46,309,888 字节 | 同左 |
+| SHA256 | `390c829c62e22c73dff39288014ad0aeba6f307086e9aa330c5c7a5a87b2ef08` | `8123b3c79a2a1823b98fedecd458e88cc0826cc3eb4f9d30d09ab49c88745890` |
+| 发布页 | [f4c-5.4.210-qgki-perf](../../releases/tag/f4c-5.4.210-qgki-perf) | [f2-5.4.210-qgki-perf](../../releases/tag/f2-5.4.210-qgki-perf) |
+| systemd 260 backports | ✅（6 补丁 + 两处 KABI 处理，见 §6） | ❌（systemd 259 容器服务报 202/FDS） |
+
+Release 内附：`Image`、`Image.gz`、`kernel-*.config`、`config-vs-stock-*.diff`、`SHA256SUMS.txt`。
 
 ## 2. 验证通过的基线
 
@@ -96,7 +99,46 @@ su -c 'dmesg | grep -ci "disagrees about version of symbol"'   # → 0
 DroidSpaces 特性页实测：可选特性中仅 `CPU limit` 与 `Process limit` 两项为叉，其余全部通过；
 容器可正常创建、启动，网络与挂载正常。
 
-## 6. 已知提示（正常现象）
+## 6. f4c：systemd 260 backports（零 CRC 漂移）
+
+f4c 在 f2 基础上合入 [`Droidspaces/droidspaces-backports`](https://github.com/Droidspaces/droidspaces-backports)
+的 5.4 系列 6 个补丁（pin `20b71ba`），使容器内 systemd 259 的常规服务（dbus / ssh / logind /
+udisks2 等）可正常启动，并满足 systemd 260+ 的内核需求：
+
+- `statx: add mount ID`（`STATX_MNT_ID` / `stx_mnt_id`）
+- `statx: add mount_root`（`STATX_ATTR_MOUNT_ROOT`）
+- `utimensat: AT_EMPTY_PATH` 支持
+- `vfs: faccessat2`（syscall 439）
+- `open: close_range`（syscall 436）+ arm64 wire-up
+- 系统调用重编号：本树的 `process_madvise` 原在 **436**，改到 GKI 的 **440**，`__NR_syscalls`
+  437→441，与 AOSP bionic（Android 13）一致。systemd 259 起每个服务 fork 前调
+  `close_range(3, ~0, CLOSE_RANGE_UNSHARE)`（glibc 用主线编号 436），f2 上该编号被
+  `process_madvise` 占用，容器内所有服务报 `Failed at step FDS (202)`。
+
+### 两处 KABI 处理（f4c 的核心）
+
+1. **`struct kstat` 新增 `u64 mnt_id`**：用 `#ifndef __GENKSYMS__` 包住，genksyms（CRC 计算）
+   看不到该字段。若不屏蔽，`inode_operations.getattr(struct kstat *)` 会把新字段传播进
+   inode / dentry / path / file 传递引用链，约 60% 导出符号 CRC 漂移（8189/13586）→ 真机卡开机。
+2. **`fs/stat.c` 不引入 `fs/mount.h`**：0001 补丁原样会往 `fs/stat.c` 加 `#include "mount.h"`，
+   使 `struct vfsmount` 在该 TU 由前向声明变为完整定义，genksyms 对
+   `struct path { struct vfsmount *mnt; }` 的展开随之改变——该 TU 中 9 个导出符号
+   （`generic_fillattr` / `vfs_getattr` / `vfs_getattr_nosec` / `inode_*_bytes` ×6）CRC 漂移。
+   f4c 删掉该 include，把 `real_mount(path.mnt)->mnt_id` 与 `mnt_root == dentry` 两个访问移入
+   `fs/namespace.c` 的 `mnt_id_of()` / `mnt_is_root()` helper（该文件本就包含 mount.h）。
+
+`build-f4c.yml` 内置 **abi-check 门禁**：同一次 run 分别构建 f4c 与 f2-ref，逐符号 diff
+`Module.symvers`，任何一个 CRC 变动都让构建直接失败。f4c 实测：
+
+```
+ref symbols=13586, candidate symbols=13586
+CHANGED CRC: 0    REMOVED: 0    ADDED: 0
+```
+
+真机实测：boot 正常、`disagrees about version of symbol` = 0、Ubuntu（systemd 259.9）容器
+可进入桌面环境，dbus / ssh / logind 不再报 202/FDS。
+
+## 7. 已知提示（正常现象）
 
 开机后系统会弹一次：
 
@@ -111,7 +153,14 @@ DroidSpaces 特性页实测：可选特性中仅 `CPU limit` 与 `Process limit`
 - 同一矩阵还要求 `CONFIG_IP6_NF_NAT=n`，所以开启 IPv6 NAT 也会被判不符；
 - 二者与“提示消失”不可兼得（除非改 system 分区或放弃容器能力）。
 
-## 7. 编译
+容器（systemd 259+）控制台另有两类无害提示：
+
+- `bpf-firewall: Attaching egress BPF program to cgroup ... failed: Operation not permitted`：
+  systemd 默认为服务开启 IP 过滤/统计（cgroup BPF attach），容器内无权限，仅警告，不影响服务；
+- `Failed to read pids.max ... No data available`：对应永久放弃的 `CONFIG_CGROUP_PIDS`，
+  systemd 自动忽略，进程数限制请用容器内 `ulimit -u`。
+
+## 8. 编译
 
 仓库内所有工作流都是 **GitHub Actions + AOSP clang 11.0.2** 的完整可复现构建，
 手动 `workflow_dispatch` 触发即可：
@@ -119,10 +168,12 @@ DroidSpaces 特性页实测：可选特性中仅 `CPU limit` 与 `Process limit`
 | 工作流 | 用途 |
 |---|---|
 | `build-final.yml` | 生成 f1（无 macvlan / IPv6 NAT 的保守版） |
-| `build-f2.yml` | 生成 f2（当前发布版：f1 + MACVLAN + IPv6 NAT） |
+| `build-f2.yml` | 生成 f2（基础版：f1 + MACVLAN + IPv6 NAT） |
+| `build-f4c.yml` | 生成 **f4c（当前发布版）**：f2 + systemd-260 backports，含同 run 的 ABI CRC 门禁 |
+| `release-f2.yml` / `release-f4c.yml` | 把构建产物发布到 Releases |
+| `diag-fsstat.yml` | fs/stat.c 单 TU genksyms 诊断（CRC 漂移定位过程，工程记录） |
 | `build-clang11.yml` | 工具链对齐验证（stock11 与原厂配置对照） |
 | `build-bisect*.yml` | 历次 ABI 排查矩阵（保留作工程记录） |
-| `release-f2.yml` | 把构建产物发布到 Releases |
 
 关键构建参数：
 
@@ -137,7 +188,7 @@ make O=../out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
 - 构建脚本内置硬校验：`CGROUP_PIDS` / `CGROUP_DEVICE` / `BRIDGE_NETFILTER` / `IP_SET` /
   `FAIR_GROUP_SCHED` / `CFS_BANDWIDTH` 只要有一个被开启，直接失败。
 
-## 8. 刷入与回退
+## 9. 刷入与回退
 
 ```bash
 # 1) 备份（若还没有）
@@ -145,14 +196,14 @@ dd if=/dev/block/bootdevice/by-name/boot of=/sdcard/boot_apatch_backup.img
 
 # 2) 替换内核并重打包（Termux + magiskboot）
 magiskboot unpack /sdcard/boot_apatch_backup.img
-cp /sdcard/Image-f2-macvlan-ipv6nat kernel
-magiskboot repack /sdcard/boot_apatch_backup.img /sdcard/boot-f2.img
+cp /sdcard/Image-f4c kernel                 # 或 Image-f2-macvlan-ipv6nat
+magiskboot repack /sdcard/boot_apatch_backup.img /sdcard/boot-f4c.img
 
 # 3) 先临时验证，不写分区
-fastboot boot /sdcard/boot-f2.img
+fastboot boot /sdcard/boot-f4c.img
 
 # 4) 确认可进系统后正式刷入（推荐再用 APatch 修补一次以保留 root）
-fastboot flash boot /sdcard/boot-f2.img
+fastboot flash boot /sdcard/boot-f4c.img
 
 # 回退
 fastboot flash boot /sdcard/boot_apatch_backup.img
@@ -160,7 +211,7 @@ fastboot flash boot /sdcard/boot_apatch_backup.img
 
 注意：换内核后若要用 APatch，需把 `Image` 交给 APatch 重新修补（superkey 沿用旧配置）。
 
-## 9. 仓库结构
+## 10. 仓库结构
 
 ```
 ├── stock.config                     # 从原厂内核 IKCONFIG 提取的完整配置（构建基准）
@@ -170,7 +221,7 @@ fastboot flash boot /sdcard/boot_apatch_backup.img
 └── .github/workflows/               # 全部构建 / 排查 / 发布工作流
 ```
 
-## 10. 自检命令
+## 11. 自检命令
 
 ```bash
 su -c 'uname -r'                                                   # 5.4.210-qgki-perf
@@ -178,10 +229,11 @@ su -c 'dmesg | grep -ci "disagrees about version of symbol"'        # 0
 su -c 'zcat /proc/config.gz | grep -E "^CONFIG_(SYSVIPC|IPC_NS|USER_NS|PID_NS|DEVTMPFS|MACVLAN|IP6_NF_NAT)="'
 ```
 
-## 11. 致谢与声明
+## 12. 致谢与声明
 
 - 内核源码：[alfaonyt/android_kernel_asus_sm8350](https://github.com/alfaonyt/android_kernel_asus_sm8350)
-- 容器方案：[DroidSpaces](https://github.com/Goldzxcbug/Droidspaces_Kernel_patch)
+- 容器方案：[DroidSpaces](https://github.com/Goldzxcbug/Droidspaces_Kernel_patch)，
+  systemd-260 补丁来自 [Droidspaces/droidspaces-backports](https://github.com/Droidspaces/droidspaces-backports)
 - KABI 机制：Android GKI `android_kabi.h`
 
 **声明**：本仓库仅为个人设备的内核构建记录，非官方固件，不含任何 ASUS/Google 专有代码。
