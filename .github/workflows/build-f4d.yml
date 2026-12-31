@@ -368,7 +368,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: rog5-f4d-meta
-          path: f4c
+          path: f4d
 
       - name: Download f2-ref meta
         uses: actions/download-artifact@v4
