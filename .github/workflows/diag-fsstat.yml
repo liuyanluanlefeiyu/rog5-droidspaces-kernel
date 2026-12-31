@@ -1,0 +1,186 @@
+name: DIAG fs/stat.o symtypes (ref vs f4b)
+
+# Cheap diagnostic: build ONLY fs/stat.o twice in one job - once in the f2-ref
+# tree state, once in the f4b (backports + masked kstat) state - and diff the
+# genksyms .symtypes text for the 9 symbols whose CRCs still moved in f4b:
+#   generic_fillattr, vfs_getattr, vfs_getattr_nosec,
+#   inode_add_bytes, __inode_add_bytes, inode_sub_bytes, __inode_sub_bytes,
+#   inode_get_bytes, inode_set_bytes
+# The token diff of the expanded type strings will show exactly what leaks
+
+on:
+  workflow_dispatch:
+
+jobs:
+  diag:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    name: diag fs/stat.o symtypes
+    steps:
+      - name: Checkout this package
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            cpio kmod zip zstd python3 curl \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Fetch AOSP clang 11.0.2 (r383902b)
+        run: |
+          set -euo pipefail
+          base=https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive
+          ok=0
+          for attempt in 1 2 3; do
+            for ref in refs/heads/android11-release refs/heads/android11-gsi refs/heads/android-11.0.0_r1; do
+              echo "attempt=$attempt ref=$ref"
+              rm -f /tmp/clang.tar.gz
+              if curl -fL --retry 5 --retry-all-errors --retry-delay 5 \
+                   --connect-timeout 30 -o /tmp/clang.tar.gz \
+                   "$base/$ref/clang-r383902b.tar.gz" \
+                 && tar tzf /tmp/clang.tar.gz > /dev/null 2>&1; then
+                echo "verified tarball from $ref"; ok=1; break 2
+              fi
+            done
+          done
+          [ "$ok" -eq 1 ] || { echo 'FATAL: clang download failed'; exit 1; }
+          mkdir -p "$HOME/clang11"
+          tar xf /tmp/clang.tar.gz -C "$HOME/clang11"
+          echo "$HOME/clang11/bin" >> "$GITHUB_PATH"
+          "$HOME/clang11/bin/clang" --version | grep -q 'clang version 11\.0\.2'
+
+      - name: Clone ROG5 kernel
+        run: |
+          git clone --depth=1 -b lineage-20 \
+            https://github.com/alfaonyt/android_kernel_asus_sm8350 kernel
+
+      - name: Fetch DroidSpaces backports (same pinned commit as build-f4b)
+        run: |
+          set -euo pipefail
+          sha=20b71baa54ea2041c5c7a82047f3e83584588c6d
+          base="https://raw.githubusercontent.com/Droidspaces/droidspaces-backports/$sha/kernel-5.4-series"
+          mkdir -p backports
+          for p in \
+            0001-statx-add-mount-ID \
+            0002-statx-add-mount_root \
+            0003-utimensat-AT_EMPTY_PATH-support \
+            0004-vfs-add-faccessat2-syscall \
+            0005-open-add-close_range \
+            0006-arch-wire-up-close_range ; do
+            curl -fsSL --retry 5 -o "backports/$p.patch" "$base/$p.patch"
+          done
+          ls -l backports
+
+      - name: Apply KABI patches + configure (same as f4b)
+        working-directory: kernel
+        env:
+          KCFLAGS: -D__ANDROID_COMMON_KERNEL__
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/clang11/bin:$PATH"
+          git apply "$GITHUB_WORKSPACE/0001-rog5-sysvipc-kabi.patch"
+          git apply "$GITHUB_WORKSPACE/0002-rog5-posix-mqueue-kabi.patch"
+          git config user.email ci@local
+          git config user.name ci
+          git commit -am 'apply DroidSpaces KABI patches'
+
+          touch .scmversion
+          make O=../out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 vendor/anakin_defconfig
+          cp "$GITHUB_WORKSPACE/stock.config" ../out/.config
+          ./scripts/config --file ../out/.config -d LOCALVERSION_AUTO -d RELR
+          for c in SYSVIPC SYSVIPC_SYSCTL SYSVIPC_COMPAT POSIX_MQUEUE POSIX_MQUEUE_SYSCTL \
+                   IPC_NS USER_NS PID_NS DEVTMPFS TMPFS_XATTR TMPFS_POSIX_ACL MACVLAN \
+                   IP6_NF_NAT IP6_NF_TARGET_MASQUERADE; do
+            ./scripts/config --file ../out/.config -e $c
+          done
+          make O=../out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 olddefconfig
+
+      - name: Build ref fs/stat.o (f2-ref state) and capture symtypes
+        working-directory: kernel
+        env:
+          KCFLAGS: -D__ANDROID_COMMON_KERNEL__
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/clang11/bin:$PATH"
+          mkdir -p ../diag
+          make -j"$(nproc)" O=../out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 fs/stat.o
+          echo '--- files around fs/stat.o ---'
+          ls -la ../out/fs/ | grep -i stat || true
+          echo '--- symtypes files ---'
+          find ../out -name '*symtypes*' -maxdepth 3 | head -20 || true
+          ST=$(find ../out -maxdepth 3 -name '*symtypes*' -path '*fs*' | head -1 || true)
+          echo "symtypes file: $ST"
+          [ -n "$ST" ] && cp "$ST" ../diag/ref.symtypes || echo 'NO SYMTYPES FILE'
+          nm ../out/fs/stat.o 2>/dev/null | grep '__crc_' | sort > ../diag/ref-nm-crc.txt || true
+          wc -l ../diag/ref-nm-crc.txt || true
+
+      - name: Transition to f4b state (renumber + 6 backports + genksyms mask)
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          sed -i 's/^#define __NR_process_madvise 436$/#define __NR_process_madvise 440/' include/uapi/asm-generic/unistd.h
+          sed -i 's/^#define __NR_syscalls 437$/#define __NR_syscalls 441/'                    include/uapi/asm-generic/unistd.h
+          sed -i 's/^#define __NR_process_madvise 436$/#define __NR_process_madvise 440/' arch/arm64/include/asm/unistd32.h
+          sed -i 's/^#define __NR_compat_syscalls[ \t]*437$/#define __NR_compat_syscalls\t\t441/' arch/arm64/include/asm/unistd.h
+          sed -i 's/^436\tcommon\tprocess_madvise/440\tcommon\tprocess_madvise/' arch/arm/tools/syscall.tbl
+          git commit -am 'arm64: move process_madvise to 440, grow syscall tables to 441'
+          git am "$GITHUB_WORKSPACE"/backports/*.patch
+          python3 - <<'EOF'
+          p = 'include/linux/stat.h'
+          s = open(p).read()
+          old = '\tu64\t\tmnt_id;\n'
+          assert s.count(old) == 1
+          s = s.replace(old, '#ifndef __GENKSYMS__\n' + old + '#endif\n')
+          open(p, 'w').write(s)
+          print('masked kstat.mnt_id from genksyms')
+          EOF
+          grep -n -B3 -A3 'mnt_id' include/linux/stat.h
+
+      - name: Build f4b fs/stat.o and capture symtypes
+        working-directory: kernel
+        env:
+          KCFLAGS: -D__ANDROID_COMMON_KERNEL__
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/clang11/bin:$PATH"
+          make -j"$(nproc)" O=../out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 fs/stat.o
+          ST=$(find ../out -maxdepth 3 -name '*symtypes*' -path '*fs*' | head -1 || true)
+          echo "symtypes file: $ST"
+          [ -n "$ST" ] && cp "$ST" ../diag/f4b.symtypes || echo 'NO SYMTYPES FILE'
+          nm ../out/fs/stat.o 2>/dev/null | grep '__crc_' | sort > ../diag/f4b-nm-crc.txt || true
+
+      - name: Compare symtypes and CRCs
+        run: |
+          set -euo pipefail
+          cd diag
+          ls -la
+          echo '==== nm __crc_ diff ===='
+          diff ref-nm-crc.txt f4b-nm-crc.txt || true
+          echo '==== symtypes diff (first 200 lines) ===='
+          if [ -f ref.symtypes ] && [ -f f4b.symtypes ]; then
+            wc -c ref.symtypes f4b.symtypes
+            diff ref.symtypes f4b.symtypes | head -200 || true
+          else
+            echo 'symtypes missing, listing out fs dir:'
+            ls -la ../out/fs/ | head -60
+          fi
+          echo '==== grep the 9 symbols in both symtypes ===='
+          for s in generic_fillattr vfs_getattr vfs_getattr_nosec inode_add_bytes inode_sub_bytes inode_get_bytes inode_set_bytes __inode_add_bytes __inode_sub_bytes; do
+            echo "--- $s"
+            grep -n "$s" ref.symtypes 2>/dev/null | head -2 || true
+            grep -n "$s" f4b.symtypes 2>/dev/null | head -2 || true
+          done
+
+      - name: Upload diag artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diag-fsstat-symtypes
+          path: diag/
+          if-no-files-found: warn
