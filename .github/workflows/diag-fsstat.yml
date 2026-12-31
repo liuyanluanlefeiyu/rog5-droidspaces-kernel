@@ -1,12 +1,8 @@
-name: DIAG fs/stat.o symtypes (ref vs f4b)
+name: DIAG v2 fs/stat.o symversions + preprocessed diff
 
-# Cheap diagnostic: build ONLY fs/stat.o twice in one job - once in the f2-ref
-# tree state, once in the f4b (backports + masked kstat) state - and diff the
-# genksyms .symtypes text for the 9 symbols whose CRCs still moved in f4b:
-#   generic_fillattr, vfs_getattr, vfs_getattr_nosec,
-#   inode_add_bytes, __inode_add_bytes, inode_sub_bytes, __inode_sub_bytes,
-#   inode_get_bytes, inode_set_bytes
-# The token diff of the expanded type strings will show exactly what leaks
+# v2: capture stat.o.symversions (symbol->crc per TU) for ref and f4b tree
+# states, plus the preprocessed (-D__GENKSYMS__) translation units, and diff.
+# Also builds fs/proc/inode.o (PDE_DATA's TU) as a cross-check for struct inode.
 
 on:
   workflow_dispatch:
@@ -15,7 +11,7 @@ jobs:
   diag:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
-    name: diag fs/stat.o symtypes
+    name: diag v2
     steps:
       - name: Checkout this package
         uses: actions/checkout@v4
@@ -35,7 +31,6 @@ jobs:
           ok=0
           for attempt in 1 2 3; do
             for ref in refs/heads/android11-release refs/heads/android11-gsi refs/heads/android-11.0.0_r1; do
-              echo "attempt=$attempt ref=$ref"
               rm -f /tmp/clang.tar.gz
               if curl -fL --retry 5 --retry-all-errors --retry-delay 5 \
                    --connect-timeout 30 -o /tmp/clang.tar.gz \
@@ -99,7 +94,7 @@ jobs:
           make O=../out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 olddefconfig
 
-      - name: Build ref fs/stat.o (f2-ref state) and capture symtypes
+      - name: Build REF objects (V=1) and capture symversions + preprocessed TU
         working-directory: kernel
         env:
           KCFLAGS: -D__ANDROID_COMMON_KERNEL__
@@ -107,17 +102,27 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/clang11/bin:$PATH"
           mkdir -p ../diag
-          make -j"$(nproc)" O=../out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-            CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 fs/stat.o
-          echo '--- files around fs/stat.o ---'
-          ls -la ../out/fs/ | grep -i stat || true
-          echo '--- symtypes files ---'
-          find ../out -name '*symtypes*' -maxdepth 3 | head -20 || true
-          ST=$(find ../out -maxdepth 3 -name '*symtypes*' -path '*fs*' | head -1 || true)
-          echo "symtypes file: $ST"
-          [ -n "$ST" ] && cp "$ST" ../diag/ref.symtypes || echo 'NO SYMTYPES FILE'
-          nm ../out/fs/stat.o 2>/dev/null | grep '__crc_' | sort > ../diag/ref-nm-crc.txt || true
-          wc -l ../diag/ref-nm-crc.txt || true
+          make -j"$(nproc)" V=1 O=../out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 fs/stat.o fs/proc/inode.o \
+            > ../diag/ref-build.log 2>&1 || { tail -40 ../diag/ref-build.log; exit 1; }
+          cp ../out/fs/stat.o.symversions     ../diag/ref.stat.symversions
+          cp ../out/fs/proc/inode.o.symversions ../diag/ref.inode.symversions
+          echo '==== ref stat.o symversions ===='
+          cat ../diag/ref.stat.symversions
+          echo '==== genksyms / clang command lines from V=1 log ===='
+          grep -n -E 'genksyms|__GENKSYMS__' ../diag/ref-build.log | head -10 || true
+          LINE=$(grep -m1 -E 'clang .* -o *fs/stat\.o ' ../diag/ref-build.log || true)
+          if [ -z "$LINE" ]; then
+            LINE=$(grep -m1 'savedcmd' ../out/fs/.stat.o.cmd || true)
+            LINE=${LINE#*:= }
+          fi
+          echo "clang line: $LINE"
+          PRE=$(echo "$LINE" | sed -E 's/ +-c .*$//')
+          echo "prefix: ${PRE:0:400}"
+          bash -c "$PRE -E -D__GENKSYMS__ fs/stat.c > ../diag/ref.stat.i"
+          wc -c ../diag/ref.stat.i
+          echo '==== kstat in ref.i ===='
+          grep -n -A24 'struct kstat {' ../diag/ref.stat.i | head -30
 
       - name: Transition to f4b state (renumber + 6 backports + genksyms mask)
         working-directory: kernel
@@ -141,46 +146,62 @@ jobs:
           EOF
           grep -n -B3 -A3 'mnt_id' include/linux/stat.h
 
-      - name: Build f4b fs/stat.o and capture symtypes
+      - name: Build F4B objects (V=1) and capture symversions + preprocessed TU
         working-directory: kernel
         env:
           KCFLAGS: -D__ANDROID_COMMON_KERNEL__
         run: |
           set -euo pipefail
           export PATH="$HOME/clang11/bin:$PATH"
-          make -j"$(nproc)" O=../out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-            CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 fs/stat.o
-          ST=$(find ../out -maxdepth 3 -name '*symtypes*' -path '*fs*' | head -1 || true)
-          echo "symtypes file: $ST"
-          [ -n "$ST" ] && cp "$ST" ../diag/f4b.symtypes || echo 'NO SYMTYPES FILE'
-          nm ../out/fs/stat.o 2>/dev/null | grep '__crc_' | sort > ../diag/f4b-nm-crc.txt || true
+          make -j"$(nproc)" V=1 O=../out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 fs/stat.o fs/proc/inode.o \
+            > ../diag/f4b-build.log 2>&1 || { tail -40 ../diag/f4b-build.log; exit 1; }
+          cp ../out/fs/stat.o.symversions     ../diag/f4b.stat.symversions
+          cp ../out/fs/proc/inode.o.symversions ../diag/f4b.inode.symversions
+          echo '==== f4b stat.o symversions ===='
+          cat ../diag/f4b.stat.symversions
+          LINE=$(grep -m1 -E 'clang .* -o *fs/stat\.o ' ../diag/f4b-build.log || true)
+          if [ -z "$LINE" ]; then
+            LINE=$(grep -m1 'savedcmd' ../out/fs/.stat.o.cmd || true)
+            LINE=${LINE#*:= }
+          fi
+          echo "clang line: $LINE"
+          PRE=$(echo "$LINE" | sed -E 's/ +-c .*$//')
+          bash -c "$PRE -E -D__GENKSYMS__ fs/stat.c > ../diag/f4b.stat.i"
+          wc -c ../diag/f4b.stat.i
+          echo '==== kstat in f4b.i (should NOT contain mnt_id) ===='
+          grep -n -A24 'struct kstat {' ../diag/f4b.stat.i | head -30
 
-      - name: Compare symtypes and CRCs
+      - name: Compare
         run: |
           set -euo pipefail
           cd diag
-          ls -la
-          echo '==== nm __crc_ diff ===='
-          diff ref-nm-crc.txt f4b-nm-crc.txt || true
-          echo '==== symtypes diff (first 200 lines) ===='
-          if [ -f ref.symtypes ] && [ -f f4b.symtypes ]; then
-            wc -c ref.symtypes f4b.symtypes
-            diff ref.symtypes f4b.symtypes | head -200 || true
-          else
-            echo 'symtypes missing, listing out fs dir:'
-            ls -la ../out/fs/ | head -60
-          fi
-          echo '==== grep the 9 symbols in both symtypes ===='
-          for s in generic_fillattr vfs_getattr vfs_getattr_nosec inode_add_bytes inode_sub_bytes inode_get_bytes inode_set_bytes __inode_add_bytes __inode_sub_bytes; do
-            echo "--- $s"
-            grep -n "$s" ref.symtypes 2>/dev/null | head -2 || true
-            grep -n "$s" f4b.symtypes 2>/dev/null | head -2 || true
-          done
+          echo '########## 1. stat.o.symversions diff (the 9) ##########'
+          diff ref.stat.symversions f4b.stat.symversions || true
+          echo '########## 2. proc/inode.o.symversions diff (PDE_DATA cross-check) ##########'
+          diff ref.inode.symversions f4b.inode.symversions || true
+          echo '########## 3. preprocessed TU diff line count ##########'
+          diff ref.stat.i f4b.stat.i | wc -l || true
+          echo '########## 4. preprocessed TU diff (first 260 lines) ##########'
+          diff ref.stat.i f4b.stat.i | head -260 || true
+          echo '########## 5. struct statx in both ##########'
+          grep -n -A12 'struct statx {' ref.stat.i | head -16 || true
+          echo '---'
+          grep -n -A12 'struct statx {' f4b.stat.i | head -16 || true
+          echo '########## 6. genksyms availability / options ##########'
+          ls -la ../kernel/scripts/genksyms/ 2>/dev/null | head || true
+          ../kernel/scripts/genksyms/genksyms --help 2>&1 | head -25 || true
 
       - name: Upload diag artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: diag-fsstat-symtypes
-          path: diag/
+          name: diag2-fsstat
+          path: |
+            diag/ref.stat.symversions
+            diag/f4b.stat.symversions
+            diag/ref.inode.symversions
+            diag/f4b.inode.symversions
+            diag/ref.stat.i
+            diag/f4b.stat.i
           if-no-files-found: warn
