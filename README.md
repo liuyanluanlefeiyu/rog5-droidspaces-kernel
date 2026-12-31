@@ -10,15 +10,16 @@
 
 ## 1. 最终产物
 
-当前推荐 **f4c**（f2 + systemd 260 backports，零 CRC 漂移）：
+当前推荐 **f4d**（f4c + procfs named hidepid，零 CRC 漂移）：
 
-| 项 | f4c（当前推荐） | f2（基础版） |
-|---|---|---|
-| 内核版本 | `5.4.210-qgki-perf`（与原厂完全一致） | 同左 |
-| 镜像大小 | 46,309,888 字节 | 同左 |
-| SHA256 | `390c829c62e22c73dff39288014ad0aeba6f307086e9aa330c5c7a5a87b2ef08` | `8123b3c79a2a1823b98fedecd458e88cc0826cc3eb4f9d30d09ab49c88745890` |
-| 发布页 | [f4c-5.4.210-qgki-perf](../../releases/tag/f4c-5.4.210-qgki-perf) | [f2-5.4.210-qgki-perf](../../releases/tag/f2-5.4.210-qgki-perf) |
-| systemd 260 backports | ✅（6 补丁 + 两处 KABI 处理，见 §6） | ❌（systemd 259 容器服务报 202/FDS） |
+| 项 | f4d（当前推荐） | f4c | f2（基础版） |
+|---|---|---|---|
+| 内核版本 | `5.4.210-qgki-perf`（与原厂完全一致） | 同左 | 同左 |
+| 镜像大小 | 46,309,888 字节 | 同左 | 同左 |
+| SHA256 | `c65573ab3863b079799f658ffca097cf17cfe247cf0c690628f1a911818bcb76` | `390c829c62e22c73dff39288014ad0aeba6f307086e9aa330c5c7a5a87b2ef08` | `8123b3c79a2a1823b98fedecd458e88cc0826cc3eb4f9d30d09ab49c88745890` |
+| 发布页 | [f4d-5.4.210-qgki-perf](../../releases/tag/f4d-5.4.210-qgki-perf) | [f4c-5.4.210-qgki-perf](../../releases/tag/f4c-5.4.210-qgki-perf) | [f2-5.4.210-qgki-perf](../../releases/tag/f2-5.4.210-qgki-perf) |
+| systemd 260 backports | ✅（见 §6） | ✅ | ❌（systemd 259 容器服务报 202/FDS） |
+| `ProtectProc=` 沙箱服务（systemd 257+） | ✅ | ❌（networkd / userdbd 报 226/NAMESPACE，NAT 模式无 IPv4） | ❌ |
 
 Release 内附：`Image`、`Image.gz`、`kernel-*.config`、`config-vs-stock-*.diff`、`SHA256SUMS.txt`。
 
@@ -99,7 +100,7 @@ su -c 'dmesg | grep -ci "disagrees about version of symbol"'   # → 0
 DroidSpaces 特性页实测：可选特性中仅 `CPU limit` 与 `Process limit` 两项为叉，其余全部通过；
 容器可正常创建、启动，网络与挂载正常。
 
-## 6. f4c：systemd 260 backports（零 CRC 漂移）
+## 6. f4c / f4d：systemd 260 backports（零 CRC 漂移）
 
 f4c 在 f2 基础上合入 [`Droidspaces/droidspaces-backports`](https://github.com/Droidspaces/droidspaces-backports)
 的 5.4 系列 6 个补丁（pin `20b71ba`），使容器内 systemd 259 的常规服务（dbus / ssh / logind /
@@ -138,6 +139,21 @@ CHANGED CRC: 0    REMOVED: 0    ADDED: 0
 真机实测：boot 正常、`disagrees about version of symbol` = 0、Ubuntu（systemd 259.9）容器
 可进入桌面环境，dbus / ssh / logind 不再报 202/FDS。
 
+### f4d 增补：procfs 挂载选项 `hidepid=` 的名字形式
+
+systemd 257+ 为 `systemd-networkd`、`systemd-userdbd` 等服务默认配置了 `ProtectProc=invisible`，
+其实现是按 `hidepid=invisible` 重新挂载 procfs。**名字形式的 hidepid 值（`off` / `noaccess` /
+`invisible` / `ptraceable`）是 Linux 5.8 才引入 procfs 的**，5.4 只认数字 0/1/2，`mount()` 返回
+EINVAL，导致这些服务 `Failed at step NAMESPACE (226/NAMESPACE)`：NAT 模式容器的 DHCP 客户端
+（networkd）起不来，`eth0` 拿不到 IPv4（主机模式不经 DHCP，不受影响）。
+
+f4d 给 `fs/proc/root.c` 补上 5.8 式名字解析（数字形式继续兼容，`ptraceable` 映射 4，在 5.4
+的权限检查中与 2 等价）。纯挂载选项解析改动、零结构体变化，ABI 门禁同样零漂移。
+
+真机实测（f4d）：boot 正常、`disagrees` = 0、Arch 桌面容器（systemd 263）NAT 模式**首次启动
+即获得 IPv4**（不再需要“主机↔NAT 切换重启”的绕法），`systemd-networkd` / `systemd-userdbd`
+正常运行；控制台仅剩 `bpf-firewall EPERM` 与 `pids.max` 两条无害提示（见 §7）。
+
 ## 7. 已知提示（正常现象）
 
 开机后系统会弹一次：
@@ -169,8 +185,9 @@ CHANGED CRC: 0    REMOVED: 0    ADDED: 0
 |---|---|
 | `build-final.yml` | 生成 f1（无 macvlan / IPv6 NAT 的保守版） |
 | `build-f2.yml` | 生成 f2（基础版：f1 + MACVLAN + IPv6 NAT） |
-| `build-f4c.yml` | 生成 **f4c（当前发布版）**：f2 + systemd-260 backports，含同 run 的 ABI CRC 门禁 |
-| `release-f2.yml` / `release-f4c.yml` | 把构建产物发布到 Releases |
+| `build-f4c.yml` | 生成 f4c（历史版本：f2 + systemd-260 backports + KABI 处理） |
+| `build-f4d.yml` | 生成 **f4d（当前发布版）**：f4c + procfs named hidepid，含同 run 的 ABI CRC 门禁 |
+| `release-f2.yml` / `release-f4c.yml` / `release-f4d.yml` | 把构建产物发布到 Releases |
 | `diag-fsstat.yml` | fs/stat.c 单 TU genksyms 诊断（CRC 漂移定位过程，工程记录） |
 | `build-clang11.yml` | 工具链对齐验证（stock11 与原厂配置对照） |
 | `build-bisect*.yml` | 历次 ABI 排查矩阵（保留作工程记录） |
@@ -196,14 +213,14 @@ dd if=/dev/block/bootdevice/by-name/boot of=/sdcard/boot_apatch_backup.img
 
 # 2) 替换内核并重打包（Termux + magiskboot）
 magiskboot unpack /sdcard/boot_apatch_backup.img
-cp /sdcard/Image-f4c kernel                 # 或 Image-f2-macvlan-ipv6nat
-magiskboot repack /sdcard/boot_apatch_backup.img /sdcard/boot-f4c.img
+cp /sdcard/Image-f4d kernel                 # 或 Image-f2-macvlan-ipv6nat
+magiskboot repack /sdcard/boot_apatch_backup.img /sdcard/boot-f4d.img
 
 # 3) 先临时验证，不写分区
-fastboot boot /sdcard/boot-f4c.img
+fastboot boot /sdcard/boot-f4d.img
 
 # 4) 确认可进系统后正式刷入（推荐再用 APatch 修补一次以保留 root）
-fastboot flash boot /sdcard/boot-f4c.img
+fastboot flash boot /sdcard/boot-f4d.img
 
 # 回退
 fastboot flash boot /sdcard/boot_apatch_backup.img
